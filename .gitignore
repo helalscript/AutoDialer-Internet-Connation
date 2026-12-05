@@ -5,3 +5,7 @@ bin/
 obj/
 *.log
 settings.ini
+
+# MSIX packaging output and downloaded SDK tools (packaging/package.ps1)
+dist/
+tools/

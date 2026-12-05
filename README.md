@@ -16,20 +16,31 @@ No installation, no admin rights, no extra runtime: it runs on the .NET Framewor
 - Balloon notifications for connect, disconnect and errors, with hints for common `rasdial` error codes
 - Single-instance protection and a log file with automatic rotation
 
-## Quick start
+## Install
+
+### Microsoft Store (recommended)
+
+Install AutoDialer from the Microsoft Store, then open it from the Start menu. On first launch the Settings window opens:
+
+- **Connection**: the name shown in *Control Panel → Network Connections*
+- **Username / Password**: your ISP login. Leave both empty if they are already saved in the connection.
+- **Start with Windows** is ticked by default; untick it if you don't want that.
+- Click **Save & Connect**.
+
+Right-click the tray icon for all options. Opening AutoDialer from the Start menu while it is already running brings up Settings.
+
+**Uninstall:** Start menu → right-click AutoDialer → *Uninstall* (or *Settings → Apps → Installed apps*). Windows removes the app, its startup entry, its settings and its log.
+
+### Portable exe
 
 1. Download `AutoDialer.exe` from the [Releases](../../releases) page, or build it yourself (see below).
-2. Put it in a permanent folder, for example `C:\Tools\AutoDialer\`.
-3. Run it. On first launch the Settings window opens:
-   - **Connection**: the name shown in *Control Panel → Network Connections*
-   - **Username / Password**: your ISP login. Leave both empty if they are already saved in the connection.
-   - Click **Save & Connect**.
+2. Put it in a permanent folder, for example `C:\Tools\AutoDialer\`, and run it.
 
-Right-click the tray icon for all options.
+**Uninstall:** untick *Start with Windows* in the tray menu, choose *Exit*, then delete the exe and the `%APPDATA%\AutoDialer` folder.
 
 ## Build from source
 
-No SDK required. Windows already includes the C# compiler.
+No SDK required. Windows 10 or later already includes the C# compiler.
 
 ```bat
 build.bat
@@ -37,20 +48,45 @@ build.bat
 
 This compiles `src\AutoDialer.cs` with `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` and produces `AutoDialer.exe`.
 
-On Linux/macOS with Mono:
+## Publish to the Microsoft Store
 
-```bash
-mcs -langversion:5 -target:winexe -optimize+ -win32icon:src/AutoDialer.ico \
-    -r:System.Windows.Forms.dll -r:System.Drawing.dll -r:System.Security.dll \
-    -out:AutoDialer.exe src/AutoDialer.cs
-```
+The Store build is an MSIX package of the same exe. The app detects that it runs packaged and then uses the package's startup task and data folder instead of the registry and `%APPDATA%`.
+
+1. **Partner Center:** register at <https://partner.microsoft.com/dashboard> (individual developer accounts are free), create a new app and reserve its name.
+2. **Identity:** open *Product management → Product identity* and copy these values into `packaging\identity.json`:
+
+   | identity.json          | Partner Center                     |
+   |------------------------|------------------------------------|
+   | `IdentityName`         | Package/Identity/Name              |
+   | `Publisher`            | Package/Identity/Publisher (`CN=…`) |
+   | `PublisherDisplayName` | Package/Properties/PublisherDisplayName |
+   | `DisplayName`          | the reserved app name              |
+
+3. **Version:** set `AssemblyVersion` in `src\AutoDialer.cs` (the last number must be `0`, e.g. `1.0.1.0`). Raise it for every upload.
+4. **Package:**
+
+   ```bat
+   powershell -ExecutionPolicy Bypass -File packaging\package.ps1
+   ```
+
+   The first run downloads Microsoft's packaging tools (NuGet `Microsoft.Windows.SDK.BuildTools`) into `tools\`. The output is `dist\AutoDialer_<version>_x64.msix`, unsigned; the Store signs it.
+5. **Submission:** upload the `.msix` under *Packages*. The Store will also ask for:
+   - a **privacy policy URL**, because the app stores the ISP username and password (locally, encrypted with DPAPI, never sent anywhere)
+   - a justification for the **runFullTrust** restricted capability, for example: *"Desktop tray app that runs Windows' rasdial.exe to connect and reconnect the user's dial-up/PPPoE connection."*
+   - screenshots, description, category (*Utilities & tools*) and age rating
+
+**Test the package locally** before uploading: turn on *Settings → System → For developers → Developer Mode*, then run `package.ps1 -Install`. It registers `dist\layout` as an installed app so you can check the Start menu entry, *Start with Windows* (*Settings → Apps → Startup*) and uninstalling.
+
+To change the logos, edit `packaging\make-assets.ps1` and run it, or replace the PNGs in `packaging\Assets` using the same file names.
 
 ## Files & logs
 
-| What     | Where                                   |
-|----------|-----------------------------------------|
-| Settings | `%APPDATA%\AutoDialer\settings.ini`     |
-| Log      | `%APPDATA%\AutoDialer\autodialer.log`   |
+| What     | Portable exe                          | Store version                                              |
+|----------|---------------------------------------|------------------------------------------------------------|
+| Settings | `%APPDATA%\AutoDialer\settings.ini`   | `%LOCALAPPDATA%\Packages\<package>\LocalState\settings.ini` |
+| Log      | `%APPDATA%\AutoDialer\autodialer.log` | `%LOCALAPPDATA%\Packages\<package>\LocalState\autodialer.log` |
+
+*Open log* in the tray menu opens the right one. When you switch from the portable exe to the Store version, your settings are copied over on first launch.
 
 ## Common `rasdial` error codes
 

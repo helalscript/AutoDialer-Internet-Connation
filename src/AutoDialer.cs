@@ -3,7 +3,13 @@
 //  Dial-up / PPPoE connection PC start hole auto connect kore,
 //  connection drop hole ba internet stuck hole abar reconnect kore.
 //
-//  Build (Windows, kichu install lagbe na): build.bat run korun
+//  Build (Windows 10+, kichu install lagbe na): build.bat run korun
+//  Microsoft Store (MSIX) package: packaging\package.ps1
+//
+//  Duto mode e chole:
+//   - Portable exe: startup = HKCU Run key, data = %APPDATA%\AutoDialer
+//   - MSIX package: startup = manifest StartupTask, data = package LocalState
+//     (uninstall korle Windows nijei sob muche dey)
 // =====================================================================
 using System;
 using System.Collections.Generic;
@@ -12,7 +18,9 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -31,25 +39,70 @@ namespace AutoDialer
     {
         public static bool LaunchedAtStartup;
 
+        // 2nd instance ei event set kore -> running instance Settings window dekhay
+        public const string ShowEventName = "Local\\AutoDialer_ShowSettings";
+
         [STAThread]
         static void Main(string[] args)
         {
             foreach (string a in args)
                 if (a.Equals("--startup", StringComparison.OrdinalIgnoreCase)) LaunchedAtStartup = true;
+            if (!LaunchedAtStartup && AppEnv.IsPackaged)
+                LaunchedAtStartup = StoreStartup.WasLaunchedAtStartup();
 
             bool createdNew;
             using (Mutex mutex = new Mutex(true, "Local\\AutoDialer_SingleInstance", out createdNew))
             {
                 if (!createdNew)
                 {
-                    if (!LaunchedAtStartup)
-                        MessageBox.Show("AutoDialer already cholche. System tray (ghorir pashe) e icon ta dekhun.",
-                            "AutoDialer", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    if (!LaunchedAtStartup) ShowRunningInstance();
                     return;
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new TrayContext());
+            }
+        }
+
+        static void ShowRunningInstance()
+        {
+            try
+            {
+                using (EventWaitHandle ev = EventWaitHandle.OpenExisting(ShowEventName)) ev.Set();
+            }
+            catch
+            {
+                MessageBox.Show("AutoDialer is already running. Look for its icon in the system tray, next to the clock.",
+                    "AutoDialer", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  MSIX package e cholche kina
+    // ------------------------------------------------------------------
+    static class AppEnv
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetCurrentPackageFullName(ref int length, StringBuilder fullName);
+
+        const int ERROR_INSUFFICIENT_BUFFER = 122;
+        static int packaged = -1; // -1 = ekhono check kora hoyni
+
+        public static bool IsPackaged
+        {
+            get
+            {
+                if (packaged < 0)
+                {
+                    try
+                    {
+                        int len = 0;
+                        packaged = GetCurrentPackageFullName(ref len, null) == ERROR_INSUFFICIENT_BUFFER ? 1 : 0;
+                    }
+                    catch { packaged = 0; } // Windows 7: API nai
+                }
+                return packaged == 1;
             }
         }
     }
@@ -59,14 +112,34 @@ namespace AutoDialer
     // ------------------------------------------------------------------
     static class AppPaths
     {
+        static string dir;
+
         public static string Dir
         {
             get
             {
-                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AutoDialer");
-                if (!Directory.Exists(d)) Directory.CreateDirectory(d);
-                return d;
+                if (dir == null)
+                {
+                    string legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AutoDialer");
+                    string d = AppEnv.IsPackaged ? StoreStartup.LocalStatePath() : legacy;
+                    if (!Directory.Exists(d)) Directory.CreateDirectory(d);
+                    if (AppEnv.IsPackaged) MigrateSettings(legacy, d);
+                    dir = d;
+                }
+                return dir;
             }
+        }
+
+        // portable version theke Store version e gele purono settings niye ase
+        static void MigrateSettings(string from, string to)
+        {
+            try
+            {
+                string src = Path.Combine(from, "settings.ini");
+                string dst = Path.Combine(to, "settings.ini");
+                if (File.Exists(src) && !File.Exists(dst)) File.Copy(src, dst);
+            }
+            catch { }
         }
         public static string SettingsFile { get { return Path.Combine(Dir, "settings.ini"); } }
         public static string LogFile { get { return Path.Combine(Dir, "autodialer.log"); } }
@@ -199,8 +272,15 @@ namespace AutoDialer
     }
 
     // ------------------------------------------------------------------
-    //  Windows startup (HKCU Run key) - admin lage na
+    //  Windows startup
+    //   - portable exe: HKCU Run key (admin lage na)
+    //   - MSIX package: manifest er StartupTask (Run key package e kaj kore na)
     // ------------------------------------------------------------------
+    class StartupBlockedException : Exception
+    {
+        public StartupBlockedException(string msg) : base(msg) { }
+    }
+
     static class AutoStart
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -212,6 +292,7 @@ namespace AutoDialer
         {
             get
             {
+                if (AppEnv.IsPackaged) return StoreStartup.IsEnabled();
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, false))
                 {
                     if (k == null) return false;
@@ -221,13 +302,86 @@ namespace AutoDialer
             }
         }
 
+        // Windows Settings e user startup off kore dile app nije on korte pare na -> StartupBlockedException
         public static void Set(bool enable)
         {
+            if (AppEnv.IsPackaged) { StoreStartup.Set(enable); return; }
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
                 if (enable) k.SetValue(ValueName, Command);
                 else if (k.GetValue(ValueName) != null) k.DeleteValue(ValueName, false);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  WinRT API (sudhu MSIX package e call hoy). Alada class e rakha jate
+    //  portable mode e ei type gulo kokhono load na hoy.
+    // ------------------------------------------------------------------
+    static class StoreStartup
+    {
+        const string TaskId = "AutoDialerStartup"; // packaging\AppxManifest.xml er TaskId er sathe mil thakte hobe
+
+        static T Await<T>(global::Windows.Foundation.IAsyncOperation<T> op)
+        {
+            int waited = 0;
+            while (op.Status == global::Windows.Foundation.AsyncStatus.Started)
+            {
+                if (waited >= 15000) { op.Cancel(); throw new TimeoutException("Windows did not respond to the startup request."); }
+                Thread.Sleep(20);
+                waited += 20;
+            }
+            return op.GetResults();
+        }
+
+        static global::Windows.ApplicationModel.StartupTask Task()
+        {
+            return Await(global::Windows.ApplicationModel.StartupTask.GetAsync(TaskId));
+        }
+
+        public static bool IsEnabled()
+        {
+            global::Windows.ApplicationModel.StartupTaskState st = Task().State;
+            return st == global::Windows.ApplicationModel.StartupTaskState.Enabled
+                || st == global::Windows.ApplicationModel.StartupTaskState.EnabledByPolicy;
+        }
+
+        public static void Set(bool enable)
+        {
+            global::Windows.ApplicationModel.StartupTask t = Task();
+            switch (t.State)
+            {
+                case global::Windows.ApplicationModel.StartupTaskState.Disabled:
+                    if (enable) Await(t.RequestEnableAsync());
+                    break;
+                case global::Windows.ApplicationModel.StartupTaskState.Enabled:
+                    if (!enable) t.Disable();
+                    break;
+                case global::Windows.ApplicationModel.StartupTaskState.DisabledByUser:
+                    if (enable) throw new StartupBlockedException(
+                        "Startup for AutoDialer was turned off in Windows Settings. Turn it back on in Settings > Apps > Startup.");
+                    break;
+                case global::Windows.ApplicationModel.StartupTaskState.DisabledByPolicy:
+                case global::Windows.ApplicationModel.StartupTaskState.EnabledByPolicy:
+                    throw new StartupBlockedException("Startup for AutoDialer is managed by your organization's policy.");
+            }
+        }
+
+        public static bool WasLaunchedAtStartup()
+        {
+            try
+            {
+                global::Windows.ApplicationModel.Activation.IActivatedEventArgs a =
+                    global::Windows.ApplicationModel.AppInstance.GetActivatedEventArgs();
+                return a != null && a.Kind == global::Windows.ApplicationModel.Activation.ActivationKind.StartupTask;
+            }
+            catch { return false; }
+        }
+
+        // %LOCALAPPDATA%\Packages\<family>\LocalState - uninstall e Windows muche dey
+        public static string LocalStatePath()
+        {
+            return global::Windows.Storage.ApplicationData.Current.LocalFolder.Path;
         }
     }
 
@@ -260,12 +414,35 @@ namespace AutoDialer
 
         static string Q(string s) { return "\"" + s.Replace("\"", "\\\"") + "\""; }
 
-        public static bool IsConnected(string name)
+        // true = connected, false = disconnected, null = jana jayni (rasdial nijei fail korse).
+        // null hole kokhono dial korbo na - noyto connected obosthay bar bar dial hoy.
+        public static bool? QueryConnected(string name)
         {
+            if (PppInterfaceUp(name)) return true;
             string o;
-            Run("", out o);
+            if (Run("", out o) != 0) return null;
             foreach (string line in o.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                 if (line.Trim().Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        public static bool IsConnected(string name)
+        {
+            return QueryConnected(name) == true;
+        }
+
+        // Windows RAS connection er naam e ekta PPP network interface banay
+        static bool PppInterfaceUp(string name)
+        {
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Ppp
+                        && ni.OperationalStatus == OperationalStatus.Up
+                        && ni.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))
+                        return true;
+            }
+            catch { }
             return false;
         }
 
@@ -316,14 +493,14 @@ namespace AutoDialer
         {
             switch (code)
             {
-                case 623: return "Connection er naam khuje pawa jayni - Settings e naam check korun.";
-                case 651: return "Modem/device error - cable ba router check korun.";
-                case 678: return "Remote computer response dey nai - ISP line check korun.";
-                case 691: return "Username/password vul (ba ISP account problem).";
-                case 718: return "Server response dey nai (timeout).";
+                case 623: return "Connection name not found - check the name in Settings.";
+                case 651: return "Modem/device error - check the cable or router.";
+                case 678: return "Remote computer did not respond - check the ISP line.";
+                case 691: return "Wrong username/password (or ISP account problem).";
+                case 718: return "Server did not respond (timeout).";
                 case 720: return "PPP config error.";
-                case 815: return "Modem/line connected na - cable check korun.";
-                case 797: return "Modem/device pawa jayni.";
+                case 815: return "Modem/line not connected - check the cable.";
+                case 797: return "Modem/device not found.";
                 default: return "";
             }
         }
@@ -342,6 +519,7 @@ namespace AutoDialer
         volatile Settings settings;
         volatile bool paused;
         volatile bool stop;
+        volatile bool dialing; // rasdial connect cholche
         readonly AutoResetEvent wake = new AutoResetEvent(false);
         readonly object connectLock = new object();
         Thread thread;
@@ -417,23 +595,54 @@ namespace AutoDialer
                     SetState(NetState.Connected, "Connected");
                     return true;
                 }
-                SetState(NetState.Connecting, "Connecting...");
-                Log.Write("Connecting to '" + s.ConnectionName + "'" + (manual ? " (manual)" : "") + "...");
-                string output;
-                int code = Ras.Connect(s, out output);
-                if (code == 0)
+                dialing = true;
+                try
                 {
-                    Log.Write("Connected successfully.");
-                    SetState(NetState.Connected, "Connected");
-                    Raise("Connected", s.ConnectionName + " connected.", false);
-                    return true;
+                    SetState(NetState.Connecting, "Connecting...");
+                    Log.Write("Connecting to '" + s.ConnectionName + "'" + (manual ? " (manual)" : "") + "...");
+                    string output;
+                    int code = Ras.Connect(s, out output);
+                    if (code == 0)
+                    {
+                        SetState(NetState.Connected, "Connected");
+                        if (output.IndexOf("already connected", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            Log.Write("Already connected.");
+                            return true;
+                        }
+                        Log.Write("Connected successfully.");
+                        Raise("Connected", s.ConnectionName + " connected.", false);
+                        return true;
+                    }
+                    return ConnectFailed(code, output);
                 }
-                string hint = Ras.ErrorHint(code);
-                Log.Write("Connect failed (code " + code + "): " + output);
-                SetState(NetState.Disconnected, "Connect failed (" + code + ")");
-                Raise("Connect failed (error " + code + ")", hint != "" ? hint : "Log file dekhun.", true);
-                return false;
+                finally { dialing = false; }
             }
+        }
+
+        bool ConnectFailed(int code, string output)
+        {
+            string hint = Ras.ErrorHint(code);
+            Log.Write("Connect failed (code " + code + "): " + output);
+            SetState(NetState.Disconnected, "Connect failed (" + code + ")");
+            Raise("Connect failed (error " + code + ")", hint != "" ? hint : "Check the log file.", true);
+            return false;
+        }
+
+        // Ekbar "disconnected" dekhlei dial na kore: 2s por por aro 2 bar check.
+        // Tin bar-i disconnected (ar rasdial thik moto uttor dise) hole tobei true.
+        bool ConfirmDisconnected(string name)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                if (i > 0)
+                {
+                    wake.WaitOne(2000);
+                    if (stop || dialing) return false;
+                }
+                if (Ras.QueryConnected(name) != false) return false;
+            }
+            return true;
         }
 
         void Loop()
@@ -450,6 +659,8 @@ namespace AutoDialer
             int noNetCount = 0;
             bool wasConnected = false;
             int lastFailNotify = 0;
+            int stuckRedials = 0;                       // no-internet redial koybar holo (online hole reset)
+            DateTime nextStuckRedial = DateTime.MinValue;
 
             while (!stop)
             {
@@ -458,20 +669,24 @@ namespace AutoDialer
                 {
                     if (!s.IsConfigured)
                     {
-                        SetState(NetState.NotConfigured, "Settings e connection select korun");
+                        SetState(NetState.NotConfigured, "Select a connection in Settings");
+                    }
+                    else if (dialing)
+                    {
+                        // manual "Connect now" cholche - ei round e kichu korbo na
                     }
                     else if (paused || !s.AutoReconnect)
                     {
                         bool c = Ras.IsConnected(s.ConnectionName);
                         SetState(c ? NetState.Connected : NetState.Paused, c ? "Connected (auto-reconnect off)" : "Auto-reconnect off");
                     }
-                    else if (!Ras.IsConnected(s.ConnectionName))
+                    else if (ConfirmDisconnected(s.ConnectionName))
                     {
                         noNetCount = 0;
                         if (wasConnected)
                         {
                             Log.Write("Connection lost.");
-                            Raise("Connection lost", "Reconnect kora hocche...", true);
+                            Raise("Connection lost", "Reconnecting...", true);
                         }
                         wasConnected = false;
                         SetState(NetState.Disconnected, "Disconnected");
@@ -482,13 +697,27 @@ namespace AutoDialer
                     }
                     else if (!HasInternet(s))
                     {
+                        wasConnected = true;
                         noNetCount++;
-                        SetState(NetState.NoInternet, "Connected but no internet (" + noNetCount + "/" + s.FailThreshold + ")");
-                        Log.Write("Connected but no internet (" + noNetCount + "/" + s.FailThreshold + ").");
-                        if (noNetCount >= s.FailThreshold)
+                        if (noNetCount < s.FailThreshold)
                         {
-                            Log.Write("Stuck session - redialing.");
-                            Raise("No internet", "Connection reset kora hocche...", true);
+                            SetState(NetState.NoInternet, "Connected but no internet (" + noNetCount + "/" + s.FailThreshold + ")");
+                            Log.Write("Connected but no internet (" + noNetCount + "/" + s.FailThreshold + ").");
+                        }
+                        else if (DateTime.Now < nextStuckRedial)
+                        {
+                            // age redial kore-o net ase nai (ISP side problem) - bar bar redial na kore wait
+                            SetState(NetState.NoInternet, "No internet - next reset at " + nextStuckRedial.ToString("HH:mm"));
+                            if (noNetCount == s.FailThreshold)
+                                Log.Write("Still no internet after reset. Next reset at " + nextStuckRedial.ToString("HH:mm") + ".");
+                        }
+                        else
+                        {
+                            Log.Write("Connected but no internet (" + noNetCount + "/" + s.FailThreshold + "). Stuck session - redialing.");
+                            Raise("No internet", "Resetting connection...", true);
+                            stuckRedials++;
+                            // 1st reset er por 2 min, tarpor 4, 8, 16, sorbochcho 30 min wait
+                            nextStuckRedial = DateTime.Now.AddMinutes(Math.Min(30, 1 << Math.Min(stuckRedials, 5)));
                             lock (connectLock) { Ras.Disconnect(s.ConnectionName); }
                             wake.WaitOne(3000);
                             noNetCount = 0;
@@ -499,6 +728,8 @@ namespace AutoDialer
                     {
                         if (state != NetState.Connected) Log.Write("Online.");
                         noNetCount = 0;
+                        stuckRedials = 0;
+                        nextStuckRedial = DateTime.MinValue;
                         wasConnected = true;
                         SetState(NetState.Connected, "Connected - online");
                     }
@@ -515,9 +746,12 @@ namespace AutoDialer
             Log.Write("Monitor stopped.");
         }
 
+        // Ping age; ping fail korle TCP (443, 53) diye abar check - kichu ISP/router ping block kore,
+        // tokhon sudhu ping er upor bhorsha korle net thakleo session reset hoye jay.
         static bool HasInternet(Settings s)
         {
-            foreach (string host in s.GetPingHosts())
+            string[] hosts = s.GetPingHosts();
+            foreach (string host in hosts)
             {
                 try
                 {
@@ -529,7 +763,24 @@ namespace AutoDialer
                 }
                 catch { }
             }
+            foreach (string host in hosts)
+                if (TcpReachable(host, 443) || TcpReachable(host, 53)) return true;
             return false;
+        }
+
+        static bool TcpReachable(string host, int port)
+        {
+            try
+            {
+                using (TcpClient c = new TcpClient())
+                {
+                    IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(2500)) return false;
+                    c.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch { return false; }
         }
     }
 
@@ -544,6 +795,7 @@ namespace AutoDialer
         Settings settings;
         readonly ToolStripMenuItem miStatus, miPause, miAutoStart;
         readonly Dictionary<NetState, Icon> icons = new Dictionary<NetState, Icon>();
+        readonly EventWaitHandle showEvent;
         SettingsForm openForm;
 
         public TrayContext()
@@ -595,14 +847,27 @@ namespace AutoDialer
             monitor.Notify += OnNotify;
             monitor.Start();
 
-            Log.Write("AutoDialer started" + (Program.LaunchedAtStartup ? " (Windows startup)." : "."));
+            Log.Write("AutoDialer started" + (Program.LaunchedAtStartup ? " (Windows startup)." : ".")
+                + (AppEnv.IsPackaged ? " [packaged]" : ""));
 
-            if (!settings.IsConfigured)
+            // Start menu theke abar open korle running instance Settings dekhay
+            showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+            Thread showThread = new Thread(delegate()
             {
-                // prothom bar: settings form dekhao, auto-start default on
-                try { AutoStart.Set(true); } catch { }
+                while (true)
+                {
+                    try { showEvent.WaitOne(); } catch { return; }
+                    if (invoker.IsDisposed) return;
+                    try { invoker.BeginInvoke((MethodInvoker)delegate { ShowSettings(); }); } catch { return; }
+                }
+            });
+            showThread.IsBackground = true;
+            showThread.Start();
+
+            // prothom bar: settings form dekhao. "Start with Windows" default tick thake,
+            // kintu user Save na kora porjonto startup on hoy na.
+            if (!settings.IsConfigured)
                 invoker.BeginInvoke((MethodInvoker)delegate { ShowSettings(); });
-            }
         }
 
         static bool SafeAutoStartEnabled()
@@ -656,12 +921,13 @@ namespace AutoDialer
         void ShowSettings()
         {
             if (openForm != null && !openForm.IsDisposed) { openForm.Activate(); return; }
-            openForm = new SettingsForm(settings.Clone(), SafeAutoStartEnabled());
+            bool autoStartNow = SafeAutoStartEnabled();
+            openForm = new SettingsForm(settings.Clone(), settings.IsConfigured ? autoStartNow : true);
             openForm.Saved += delegate(Settings s, bool autoStart)
             {
                 settings = s;
-                try { s.Save(); } catch (Exception ex) { MessageBox.Show("Save failed: " + ex.Message); }
-                try { AutoStart.Set(autoStart); } catch (Exception ex) { Log.Write("AutoStart error: " + ex.Message); }
+                try { s.Save(); } catch (Exception ex) { MessageBox.Show("Save failed: " + ex.Message, "AutoDialer"); }
+                if (autoStart != autoStartNow) SetAutoStart(autoStart);
                 monitor.UpdateSettings(s);
                 Log.Write("Settings saved. Connection='" + s.ConnectionName + "'");
             };
@@ -677,8 +943,27 @@ namespace AutoDialer
 
         void ToggleAutoStart()
         {
-            try { AutoStart.Set(!SafeAutoStartEnabled()); }
-            catch (Exception ex) { MessageBox.Show("Startup setting change kora jayni: " + ex.Message); }
+            SetAutoStart(!SafeAutoStartEnabled());
+        }
+
+        static void SetAutoStart(bool enable)
+        {
+            try { AutoStart.Set(enable); }
+            catch (StartupBlockedException ex)
+            {
+                Log.Write("AutoStart: " + ex.Message);
+                if (MessageBox.Show(ex.Message + "\n\nOpen Windows startup settings now?", "AutoDialer",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                {
+                    try { Process.Start("ms-settings:startupapps"); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("AutoStart error: " + ex.Message);
+                MessageBox.Show("Could not change the startup setting: " + ex.Message, "AutoDialer",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         static void OpenLog()
@@ -697,6 +982,7 @@ namespace AutoDialer
             Log.Write("AutoDialer exited.");
             tray.Visible = false;
             tray.Dispose();
+            try { showEvent.Close(); } catch { }
             ExitThread();
         }
     }
@@ -745,7 +1031,7 @@ namespace AutoDialer
 
             tbUser = new TextBox(); tbUser.Width = 250; tbUser.Text = s.Username;
             tbPass = new TextBox(); tbPass.Width = 250; tbPass.Text = s.Password; tbPass.UseSystemPasswordChar = true;
-            chkShow = new CheckBox(); chkShow.Text = "Password dekhao"; chkShow.AutoSize = true;
+            chkShow = new CheckBox(); chkShow.Text = "Show password"; chkShow.AutoSize = true;
             chkShow.CheckedChanged += delegate { tbPass.UseSystemPasswordChar = !chkShow.Checked; };
 
             nInterval = Num(5, 3600, s.CheckIntervalSec);
@@ -753,20 +1039,20 @@ namespace AutoDialer
             nDelay = Num(0, 600, s.StartupDelaySec);
             tbHosts = new TextBox(); tbHosts.Width = 250; tbHosts.Text = s.PingHosts;
 
-            chkAuto = Chk("Connection drop hole auto reconnect", s.AutoReconnect);
-            chkStartup = Chk("Windows start hole auto chalu hobe", autoStartEnabled);
-            chkNotify = Chk("Notification dekhao", s.Notifications);
+            chkAuto = Chk("Reconnect automatically when the connection drops", s.AutoReconnect);
+            chkStartup = Chk("Start with Windows", autoStartEnabled);
+            chkNotify = Chk("Show notifications", s.Notifications);
 
             AddRow(t, "Connection:", cbConn);
             Label hint = new Label();
-            hint.Text = "Network Connections e je naam ache (list e na thakle type korun)";
+            hint.Text = "The name shown in Network Connections. Type it if it is not in the list.";
             hint.ForeColor = Color.DimGray; hint.AutoSize = true; hint.MaximumSize = new Size(260, 0);
             AddRow(t, "", hint);
             AddRow(t, "Username:", tbUser);
             AddRow(t, "Password:", tbPass);
             AddRow(t, "", chkShow);
             Label hint2 = new Label();
-            hint2.Text = "Connection e password save kora thakle username/password khali rakhte paren";
+            hint2.Text = "Leave username and password empty if they are already saved in the connection.";
             hint2.ForeColor = Color.DimGray; hint2.AutoSize = true; hint2.MaximumSize = new Size(260, 0);
             AddRow(t, "", hint2);
             AddRow(t, "Check interval (sec):", nInterval);
@@ -836,7 +1122,7 @@ namespace AutoDialer
         {
             if (cbConn.Text.Trim() == "")
             {
-                MessageBox.Show(this, "Connection er naam din.", "AutoDialer", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Enter a connection name.", "AutoDialer", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 cbConn.Focus();
                 return false;
             }
